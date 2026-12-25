@@ -9,7 +9,14 @@ jobs:
         with: { distribution: temurin, java-version: '21' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '9.9.4' }
-      - run: gradle build --stacktrace
+      - name: Build
         working-directory: schemwalk
+        run: |
+          set -o pipefail
+          gradle build 2>&1 | tee log.txt || {
+            msg=$(grep -E -A12 'What went wrong|error:' log.txt | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with: { name: schemwalk-jar, path: schemwalk/build/libs/*.jar }
