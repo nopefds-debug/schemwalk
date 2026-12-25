@@ -12,8 +12,8 @@ jobs:
         with: { gradle-version: '9.9.4' }
       - name: Build
         run: |
-          set -o pipefail
           f=$(git log --name-only --pretty=format: -- '*Walker.java' | grep -m1 'Walker.java')
+          set -o pipefail
           dir="${f%/src/*}"
           echo "Building from: $dir"
           cd "$dir"
