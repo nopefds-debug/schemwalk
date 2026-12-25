@@ -1,0 +1,113 @@
+package com.example.schemwalk;
+
+import net.minecraft.block.BlockState;
+import net.minecraft.block.ButtonBlock;
+import net.minecraft.block.DispenserBlock;
+import net.minecraft.block.LeverBlock;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.item.ItemStack;
+import net.minecraft.sound.SoundEvents;
+import net.minecraft.state.property.Properties;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Pretend levers, buttons, dispensers and droppers. */
+final class Gadgets {
+    private static final Map<BlockPos, ItemStack[]> contents = new HashMap<>();
+    private static final Map<BlockPos, Integer> pressed = new HashMap<>();
+
+    static ItemStack[] slots(BlockPos pos) {
+        return contents.computeIfAbsent(pos.toImmutable(), p -> {
+            ItemStack[] s = new ItemStack[9];
+            Arrays.fill(s, ItemStack.EMPTY);
+            return s;
+        });
+    }
+
+    static void clear() {
+        contents.clear();
+        pressed.clear();
+    }
+
+    /** Returns true if the right click was used up by a gadget. */
+    static boolean use(MinecraftClient mc, ClientWorld world, BlockPos pos) {
+        BlockState state = world.getBlockState(pos);
+        if (state.getBlock() instanceof DispenserBlock) { // droppers are a kind of dispenser
+            mc.setScreen(new DispenserScreen(pos, state.getBlock().getName()));
+            return true;
+        }
+        if (state.getBlock() instanceof LeverBlock) {
+            boolean on = !state.get(Properties.POWERED);
+            FakeWorld.change(world, pos, state.with(Properties.POWERED, on));
+            Walker.sound(pos, SoundEvents.BLOCK_LEVER_CLICK);
+            if (on) fire(world, pos);
+            return true;
+        }
+        if (state.getBlock() instanceof ButtonBlock) {
+            if (!state.get(Properties.POWERED)) {
+                FakeWorld.change(world, pos, state.with(Properties.POWERED, true));
+                Walker.sound(pos, SoundEvents.BLOCK_STONE_BUTTON_CLICK_ON);
+                pressed.put(pos.toImmutable(), 20);
+                fire(world, pos);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static void tick(ClientWorld world) {
+        List<BlockPos> done = new ArrayList<>();
+        pressed.replaceAll((p, t) -> t - 1);
+        pressed.forEach((p, t) -> { if (t <= 0) done.add(p); });
+        for (BlockPos p : done) {
+            pressed.remove(p);
+            BlockState state = world.getBlockState(p);
+            if (state.getBlock() instanceof ButtonBlock) FakeWorld.change(world, p, state.with(Properties.POWERED, false));
+        }
+    }
+
+    /** Fires every fake dispenser or dropper up to two blocks from the lever or button. */
+    private static void fire(ClientWorld world, BlockPos from) {
+        for (BlockPos p : BlockPos.iterate(from.add(-2, -2, -2), from.add(2, 2, 2))) {
+            if (p.getManhattanDistance(from) <= 2 && FakeWorld.blocks.containsKey(p)
+                    && world.getBlockState(p).getBlock() instanceof DispenserBlock) {
+                eject(world, p.toImmutable());
+            }
+        }
+    }
+
+    private static void eject(ClientWorld world, BlockPos pos) {
+        ItemStack[] slots = slots(pos);
+        List<Integer> full = new ArrayList<>();
+        for (int i = 0; i < 9; i++) if (!slots[i].isEmpty()) full.add(i);
+        if (full.isEmpty()) {
+            Walker.sound(pos, SoundEvents.BLOCK_DISPENSER_FAIL);
+            return;
+        }
+        int i = full.get(world.random.nextInt(full.size()));
+        ItemStack one = slots[i].copy();
+        one.setCount(1);
+        slots[i].decrement(1);
+        Direction face = world.getBlockState(pos).get(DispenserBlock.FACING);
+        Vec3d out = new Vec3d(face.getOffsetX(), face.getOffsetY(), face.getOffsetZ());
+        Walker.spawn(Vec3d.ofCenter(pos).add(out.multiply(0.7)), out.multiply(0.25).add(0, 0.1, 0), one);
+        Walker.sound(pos, SoundEvents.BLOCK_DISPENSER_DISPENSE);
+    }
+
+    /** A broken dispenser spills what was inside. */
+    static void broken(BlockPos pos) {
+        ItemStack[] slots = contents.remove(pos);
+        if (slots == null) return;
+        for (ItemStack s : slots) {
+            if (!s.isEmpty()) Walker.spawn(Vec3d.ofCenter(pos), new Vec3d(0, 0.2, 0), s);
+        }
+    }
+}

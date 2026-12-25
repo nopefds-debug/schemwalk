@@ -1,0 +1,388 @@
+package com.example.schemwalk;
+
+import net.minecraft.block.BedBlock;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.enums.BedPart;
+import net.minecraft.block.enums.DoubleBlockHalf;
+import com.example.schemwalk.mixin.BlockItemInvoker;
+import net.minecraft.item.ItemPlacementContext;
+import net.minecraft.state.property.Properties;
+import net.minecraft.util.Hand;
+import net.minecraft.block.ShapeContext;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.client.input.Input;
+import net.minecraft.client.input.KeyboardInput;
+import net.minecraft.client.option.GameOptions;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.item.BlockItem;
+import net.minecraft.item.ItemStack;
+import net.minecraft.sound.SoundCategory;
+import net.minecraft.sound.SoundEvents;
+import net.minecraft.text.Text;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.util.shape.VoxelShapes;
+import net.minecraft.world.RaycastContext;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** A pretend body with its own physics. The real player never moves. */
+public final class Walker {
+    public static boolean active;
+    static boolean flying;
+    private static Vec3d pos = Vec3d.ZERO, prev = Vec3d.ZERO;
+    private static double vy;
+    private static boolean onGround;
+    private static ClientWorld world;
+
+    // Fake items are written into your own hotbar. real[] remembers what was there; shown[] is what we put.
+    private static final ItemStack[] real = new ItemStack[9];
+    private static final ItemStack[] shown = new ItemStack[9];
+    private static final List<ItemEntity> drops = new ArrayList<>();
+    private static int nextId = -1000, useDelay, breakDelay;
+    private static float progress;
+    private static ItemStack breakTool = ItemStack.EMPTY;
+    private static BlockPos breaking;
+    private static double walked, prevWalked, bob, prevBob;
+    private static boolean useHeld;
+
+    static void toggle(MinecraftClient mc) {
+        if (active) stop(mc); else start(mc);
+    }
+
+    static void start(MinecraftClient mc) {
+        if (active || mc.player == null) return;
+        world = mc.world;
+        pos = prev = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+        vy = 0;
+        flying = false;
+        mc.player.input = new Input(); // blank input: the real body stands still
+        active = true;
+    }
+
+    static void stop(MinecraftClient mc) {
+        if (!active) return;
+        active = false;
+        resetBreak();
+        restoreHotbar(mc);
+        for (ItemEntity e : drops) world.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED);
+        drops.clear();
+        FakeWorld.hide(world); // hidden so your real body can never stand on fake blocks
+        if (mc.player != null) mc.player.input = new KeyboardInput(mc.options);
+    }
+
+    public static Vec3d eye(float tick) {
+        // head bob while walking
+        double phase = prevWalked + (walked - prevWalked) * tick;
+        double amount = prevBob + (bob - prevBob) * tick;
+        return prev.lerp(pos, tick).add(0, 1.62 + Math.abs(Math.sin(phase * 1.8)) * 0.09 * amount, 0);
+    }
+
+    public static BlockHitResult target(MinecraftClient mc) {
+        Vec3d from = eye(mc.getRenderTickCounter().getTickProgress(true));
+        Vec3d to = from.add(mc.player.getRotationVector().multiply(5));
+        return mc.world.raycast(new RaycastContext(from, to, RaycastContext.ShapeType.OUTLINE,
+                RaycastContext.FluidHandling.NONE, ShapeContext.absent()));
+    }
+
+    static void tick(MinecraftClient mc) {
+        if (!active) return;
+        if (mc.world != world || mc.player == null) { // left the server or changed dimension
+            active = false;
+            drops.clear();
+            Arrays.fill(shown, null);
+            breaking = null;
+            FakeWorld.forget();
+            return;
+        }
+        if (mc.player.hurtTime > 0 || !mc.player.isAlive()) {
+            stop(mc);
+            if (mc.player != null) mc.player.sendMessage(Text.literal("Walk mode off: your real body took damage"), false);
+            return;
+        }
+        // inventory screens stay closed so fake items can't be clicked around on the server
+        if (mc.currentScreen instanceof HandledScreen<?>) mc.setScreen(null);
+        keepHotbar(mc);
+        FakeWorld.tick(world);
+        Gadgets.tick(world);
+        move(mc);
+        if (mc.currentScreen == null) interact(mc); else resetBreak();
+        collect(mc);
+    }
+
+    private static Box box(Vec3d p) {
+        return new Box(p.x - 0.3, p.y, p.z - 0.3, p.x + 0.3, p.y + 1.8, p.z + 0.3);
+    }
+
+    private static Vec3d collide(Box b, Vec3d d) {
+        List<VoxelShape> shapes = new ArrayList<>();
+        world.getBlockCollisions(null, b.stretch(d)).forEach(shapes::add);
+        double y = VoxelShapes.calculateMaxOffset(Direction.Axis.Y, b, shapes, d.y);
+        b = b.offset(0, y, 0);
+        double x = VoxelShapes.calculateMaxOffset(Direction.Axis.X, b, shapes, d.x);
+        b = b.offset(x, 0, 0);
+        double z = VoxelShapes.calculateMaxOffset(Direction.Axis.Z, b, shapes, d.z);
+        return new Vec3d(x, y, z);
+    }
+
+    private static void move(MinecraftClient mc) {
+        prev = pos;
+        prevWalked = walked;
+        prevBob = bob;
+        if (!world.isChunkLoaded(BlockPos.ofFloored(pos))) return;
+        GameOptions o = mc.options;
+        boolean free = mc.currentScreen == null;
+        double f = 0, s = 0;
+        if (free) {
+            f = (o.forwardKey.isPressed() ? 1 : 0) - (o.backKey.isPressed() ? 1 : 0);
+            s = (o.leftKey.isPressed() ? 1 : 0) - (o.rightKey.isPressed() ? 1 : 0);
+        }
+        double yaw = Math.toRadians(mc.player.getYaw());
+        Vec3d dir = new Vec3d(s * Math.cos(yaw) - f * Math.sin(yaw), 0, f * Math.cos(yaw) + s * Math.sin(yaw));
+        double speed = o.sprintKey.isPressed() ? 0.28 : 0.216;
+        if (flying) speed *= 2;
+        if (dir.lengthSquared() > 0) dir = dir.normalize().multiply(speed);
+
+        if (flying) {
+            vy = !free ? 0 : o.jumpKey.isPressed() ? 0.4 : o.sneakKey.isPressed() ? -0.4 : 0;
+        } else if (onGround && free && o.jumpKey.isPressed()) {
+            vy = 0.42;
+        } else {
+            vy = (vy - 0.08) * 0.98;
+        }
+
+        Vec3d want = new Vec3d(dir.x, vy, dir.z);
+        Vec3d got = collide(box(pos), want);
+        boolean blocked = got.x != want.x || got.z != want.z;
+        if (blocked && onGround) { // step up slabs and stairs
+            Box raised = box(pos).offset(0, collide(box(pos), new Vec3d(0, 0.6, 0)).y, 0);
+            Vec3d step = collide(raised, new Vec3d(dir.x, 0, dir.z));
+            if (step.horizontalLengthSquared() > got.horizontalLengthSquared()) {
+                double down = collide(raised.offset(step.x, 0, step.z), new Vec3d(0, -0.6, 0)).y;
+                got = new Vec3d(step.x, raised.minY - pos.y + down, step.z);
+            }
+        }
+        onGround = want.y < 0 && got.y != want.y;
+        if (got.y != want.y) vy = 0;
+        pos = pos.add(got);
+        if (pos.y < world.getBottomY() - 10) {
+            pos = prev = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+            vy = 0;
+        }
+        double dist = Math.hypot(pos.x - prev.x, pos.z - prev.z);
+        boolean walking = onGround && !flying && dist > 0.01;
+        bob += ((walking ? 1 : 0) - bob) * 0.3;
+        if (walking) {
+            walked += dist;
+            BlockPos below = BlockPos.ofFloored(pos.x, pos.y - 0.1, pos.z);
+            BlockState ground = world.getBlockState(below);
+            if (!ground.isAir() && (int) (walked / 1.7) != (int) ((walked - dist) / 1.7)) {
+                world.playSoundClient(pos.x, pos.y, pos.z, ground.getSoundGroup().getStepSound(), SoundCategory.PLAYERS, 0.2f, 1f, false);
+            }
+        }
+    }
+
+    private static void swing(MinecraftClient mc) {
+        mc.player.swingHand(Hand.MAIN_HAND, false); // false: only on your screen, no packet
+    }
+
+    private static void resetBreak() {
+        if (breaking != null) world.setBlockBreakingInfo(-77, breaking, -1);
+        breaking = null;
+        progress = 0;
+    }
+
+    static void sound(BlockPos p, net.minecraft.sound.SoundEvent sound) {
+        world.playSoundClient(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5, sound, SoundCategory.BLOCKS, 1f, 0.8f, false);
+    }
+
+    private static void interact(MinecraftClient mc) {
+        BlockHitResult hit = target(mc);
+        boolean onBlock = hit.getType() == HitResult.Type.BLOCK;
+        if (useDelay > 0) useDelay--;
+        if (breakDelay > 0) breakDelay--;
+        if (mc.options.attackKey.isPressed()) swing(mc);
+        boolean using = mc.options.useKey.isPressed();
+        boolean clicked = using && !useHeld;
+        useHeld = using;
+
+        if (onBlock && breakDelay == 0 && mc.options.attackKey.isPressed() && FakeWorld.blocks.containsKey(hit.getBlockPos())) {
+            BlockPos p = hit.getBlockPos();
+            ItemStack tool = mc.player.getMainHandStack();
+            // like vanilla, moving to another block or swapping tools starts over
+            if (!p.equals(breaking) || tool != breakTool) {
+                resetBreak();
+                breaking = p;
+                breakTool = tool;
+            }
+            BlockState state = world.getBlockState(p);
+            // the game's own formula: tool, efficiency, haste, fatigue and so on
+            float delta = state.calcBlockBreakingDelta(mc.player, world, p);
+            progress += delta;
+            world.setBlockBreakingInfo(-77, p, Math.min(9, (int) (progress * 10)));
+            if (mc.player.isCreative() || progress >= 1f) {
+                sound(p, state.getSoundGroup().getBreakSound());
+                world.addBlockBreakParticles(p, state);
+                boolean harvest = !state.isToolRequired() || tool.isSuitableFor(state);
+                FakeWorld.remove(world, p);
+                Gadgets.broken(p);
+                updateNeighbors(p);
+                if (!mc.player.isCreative() && harvest) drop(p, new ItemStack(state.getBlock().asItem()));
+                breakDelay = mc.player.isCreative() || delta < 1f ? 5 : 0;
+                resetBreak();
+            }
+        } else {
+            resetBreak();
+        }
+
+        if (!using || !onBlock) return;
+        BlockPos at = hit.getBlockPos();
+        boolean sneaking = mc.options.sneakKey.isPressed();
+        if (clicked && !sneaking && FakeWorld.blocks.containsKey(at) && Gadgets.use(mc, world, at)) {
+            swing(mc);
+            useDelay = 4;
+            return;
+        }
+        if (useDelay > 0) return;
+        int slot = mc.player.getInventory().getSelectedSlot();
+        ItemStack held = mc.player.getInventory().getStack(slot);
+        if (held.getItem() instanceof BlockItem item && place(mc, item, held, hit)) {
+            ItemStack left = held.copy();
+            if (!mc.player.isCreative()) left.decrement(1);
+            show(mc, slot, left.isEmpty() ? ItemStack.EMPTY : left);
+            swing(mc);
+            useDelay = 4;
+        }
+    }
+
+    /** Places like the real game does, so facing, halves and wall versions come out right. */
+    private static boolean place(MinecraftClient mc, BlockItem item, ItemStack held, BlockHitResult hit) {
+        ItemPlacementContext context = new ItemPlacementContext(mc.player, Hand.MAIN_HAND, held, hit);
+        if (!context.canPlace()) return false;
+        BlockPos p = context.getBlockPos();
+        BlockState state = ((BlockItemInvoker) item).schemwalk$placementState(context);
+        if (state == null) return false;
+        Box cube = new Box(p);
+        boolean solid = !state.getCollisionShape(world, p).isEmpty();
+        if (solid && (cube.intersects(box(pos)) || cube.intersects(mc.player.getBoundingBox()))) return false;
+
+        BlockPos second = null; // doors, tall plants and beds take two blocks
+        BlockState other = null;
+        if (state.contains(Properties.DOUBLE_BLOCK_HALF)) {
+            second = p.up();
+            other = state.with(Properties.DOUBLE_BLOCK_HALF, DoubleBlockHalf.UPPER);
+        } else if (state.getBlock() instanceof BedBlock) {
+            second = p.offset(state.get(Properties.HORIZONTAL_FACING));
+            other = state.with(Properties.BED_PART, BedPart.HEAD);
+        }
+        if (second != null && !world.getBlockState(second).isReplaceable()) return false;
+        if (!FakeWorld.place(world, p, state)) return false;
+        if (second != null) FakeWorld.place(world, second, other);
+        sound(p, state.getSoundGroup().getPlaceSound());
+        updateNeighbors(p);
+        return true;
+    }
+
+    /** Lets fences, panes, stairs and the like reconnect. */
+    private static void updateNeighbors(BlockPos p) {
+        for (Direction d : Direction.values()) {
+            BlockPos n = p.offset(d);
+            if (!FakeWorld.blocks.containsKey(n)) continue;
+            BlockState now = world.getBlockState(n);
+            BlockState next = Block.postProcessState(now, world, n);
+            if (next != now && !next.isAir()) FakeWorld.change(world, n, next);
+        }
+    }
+
+    private static void drop(BlockPos p, ItemStack stack) {
+        if (stack.isEmpty()) return;
+        spawn(new Vec3d(p.getX() + 0.5, p.getY() + 0.25, p.getZ() + 0.5), new Vec3d(0, 0.15, 0), stack);
+    }
+
+    static void spawn(Vec3d at, Vec3d velocity, ItemStack stack) {
+        ItemEntity e = new ItemEntity(world, at.x, at.y, at.z, stack);
+        e.setId(nextId--);
+        e.setVelocity(velocity);
+        world.addEntity(e);
+        drops.add(e);
+    }
+
+    private static void collect(MinecraftClient mc) {
+        Box reach = box(pos).expand(1.2, 0.6, 1.2);
+        drops.removeIf(e -> {
+            if (e.age < 10 || !reach.intersects(e.getBoundingBox())) return false;
+            ItemStack rest = e.getStack().copy();
+            while (!rest.isEmpty()) { // a stack can hold more than one item
+                ItemStack one = rest.copy();
+                one.setCount(1);
+                if (!give(mc, one)) break;
+                rest.decrement(1);
+            }
+            if (!rest.isEmpty()) {
+                e.setStack(rest);
+                return false;
+            }
+            sound(BlockPos.ofFloored(pos), SoundEvents.ENTITY_ITEM_PICKUP);
+            world.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED);
+            return true;
+        });
+    }
+
+    static boolean give(MinecraftClient mc, ItemStack stack) {
+        var inv = mc.player.getInventory();
+        for (int i = 0; i < 9; i++) {
+            ItemStack now = inv.getStack(i);
+            if (ItemStack.areItemsAndComponentsEqual(now, stack) && now.getCount() < now.getMaxCount()) {
+                ItemStack more = now.copy();
+                more.increment(1);
+                show(mc, i, more);
+                return true;
+            }
+        }
+        for (int i = 0; i < 9; i++) {
+            if (inv.getStack(i).isEmpty()) {
+                show(mc, i, stack.copy());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void show(MinecraftClient mc, int i, ItemStack stack) {
+        if (shown[i] == null) real[i] = mc.player.getInventory().getStack(i);
+        shown[i] = stack;
+        mc.player.getInventory().setStack(i, stack);
+    }
+
+    /** If the server resends a slot, remember the new real item and put the fake one back. */
+    private static void keepHotbar(MinecraftClient mc) {
+        for (int i = 0; i < 9; i++) {
+            ItemStack now = mc.player.getInventory().getStack(i);
+            if (shown[i] != null && now != shown[i]) {
+                real[i] = now;
+                mc.player.getInventory().setStack(i, shown[i]);
+            }
+        }
+    }
+
+    private static void restoreHotbar(MinecraftClient mc) {
+        if (mc.player != null) {
+            keepHotbar(mc);
+            for (int i = 0; i < 9; i++) {
+                if (shown[i] != null) mc.player.getInventory().setStack(i, real[i]);
+            }
+        }
+        Arrays.fill(shown, null);
+    }
+}
