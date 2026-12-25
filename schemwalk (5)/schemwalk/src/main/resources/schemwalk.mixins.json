@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "com.example.schemwalk.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["CameraMixin", "ClientMixin", "GameRendererMixin", "BlockItemInvoker", "PacketGuardMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
