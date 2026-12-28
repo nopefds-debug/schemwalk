@@ -1,0 +1,1 @@
+{"textures": {"p": "schemwalk:item/puddle", "particle": "schemwalk:item/puddle"}, "elements": [{"from": [3, 8, 3], "to": [13, 8.05, 13], "shade": false, "faces": {"up": {"uv": [0, 0, 16, 16], "texture": "#p"}}}]}
